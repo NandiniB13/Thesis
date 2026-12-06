@@ -13,19 +13,17 @@ pack_cluster places rooms in free coordinates, each touching a room already plac
 plot translations under which all placed rooms still fit (the plot is allowed to move).
 It returns (found, placements, nodes); found is True / False / None (time limit).
 With no time limit, False means that no valid layout exists.
-
-Search: depth-first with the "minimum remaining values" (MRV) rule - the next room is always the one that
-has the fewest legal positions (ties: most unplaced partners, then largest area), and a room with no legal
-position cuts the branch at once. One deterministic search, no restarts, so "no layout exists" is a proof.
 """
 import time
 from fractions import Fraction
 from math import gcd
 from typing import Dict, Iterable, Optional
 
+
 # --------------------------------------------------------------------------
 # Settings - change a value here and it applies everywhere
 # --------------------------------------------------------------------------
+FIRST_BUDGET = 3000        # initial MRV node budget before parallel search
 TIME_LIMIT = 60.0          # seconds per search (solve, "find more layouts", run-all); None = no limit
 
 # input validation: coordinates / room sides must be rationals that fit these limits
@@ -91,9 +89,11 @@ class _Budget(Exception):
 
 
 def _cluster_search(polygon, rects: Dict[int, tuple], required_adjacency=None, *,
-                    interior_ids: Iterable[int] = (), t_end=None, on_solution=None, per_arrangement=PER_ARRANGEMENT):
-    """One complete cluster-first MRV search (next room = the one with the fewest legal positions).
-    Returns (found, placements, nodes) with found True / False / None (time ran out)."""
+                    interior_ids: Iterable[int] = (), t_end=None, rule="mrv", node_budget=None,
+                    on_solution=None, per_arrangement=PER_ARRANGEMENT):
+    """One complete cluster-first search. rule = "mrv": next room = fewest legal positions;
+    rule = "area": fewest legal positions per unit of the room's area. Returns (found, placements, nodes)
+    with found True / False / None (time ran out) / "budget" (node_budget used up, nothing decided)."""
     nodes = [0]
     ids = list(rects)
     interior = set(interior_ids)
@@ -166,14 +166,46 @@ def _cluster_search(polygon, rects: Dict[int, tuple], required_adjacency=None, *
         v = V(w, h, i in interior)
         return T & ((v >> s) if s >= 0 else (v << -s))
 
+    def touch(a, b):
+        ax, ay, aw, ah = a
+        bx, by, bw, bh = b
+        if ax + aw == bx or bx + bw == ax:
+            return min(ay + ah, by + bh) - max(ay, by) > 0
+        if ay + ah == by or by + bh == ay:
+            return min(ax + aw, bx + bw) - max(ax, bx) > 0
+        return False
+
+    def overlap(a, b):
+        return (min(a[0] + a[2], b[0] + b[2]) > max(a[0], b[0]) and
+                min(a[1] + a[3], b[1] + b[3]) > max(a[1], b[1]))
+
     placed: Dict[int, tuple] = {}
     orient = {i: ([size[i]] if size[i][0] == size[i][1] else [size[i], (size[i][1], size[i][0])]) for i in ids}
+
+    def legal(i, r, T):
+        """new translation set if room i may go at r, else 0"""
+        if abs(r[0]) > W or abs(r[1]) > H:
+            return 0
+        pi = partners[i]
+        rx, ry, rw, rh = r
+        rx2 = rx + rw
+        ry2 = ry + rh
+        for j, (qx, qy, qw, qh) in placed.items():
+            qx2 = qx + qw
+            qy2 = qy + qh
+            ox = rx2 > qx and qx2 > rx          # positive overlap of the x ranges
+            oy = ry2 > qy and qy2 > ry
+            if ox and oy:
+                return 0                        # the rooms overlap
+            if ((oy and (rx2 == qx or qx2 == rx)) or (ox and (ry2 == qy or qy2 == ry))) != (j in pi):
+                return 0                        # touching (shared wall of positive length) must equal "required"
+        return Tof(T, r, i)
 
     def _slide(lo, hi, f, fl, sl, ax):
         """Offsets s in [lo, hi] along axis ax (0 = x, 1 = y) for a room whose extent on the other axis is
         [f, f + fl) and whose length along ax is sl, such that against EVERY placed room q the pair rule
         holds (no overlap; shared wall of positive length exactly when q is a required partner).
-        Returned as sorted disjoint inclusive intervals; no candidate that breaks the pair rule is ever built."""
+        Returned as sorted disjoint inclusive intervals; no candidate that legal() would reject is built."""
         iv = [(lo, hi)] if lo <= hi else []
         for j, q in placed.items():
             if not iv:
@@ -236,6 +268,8 @@ def _cluster_search(polygon, rects: Dict[int, tuple], required_adjacency=None, *
         # prev: room -> (anchor, options) computed at the parent; pr = (room, position) just placed.
         # An option list stays valid for the child after one more check against the new room and one AND with T.
         nodes[0] += 1
+        if node_budget is not None and nodes[0] > node_budget:
+            raise _Budget
         if t_end is not None and time.perf_counter() > t_end:
             raise _Timeout
         rest = [i for i in ids if i not in placed]
@@ -271,30 +305,26 @@ def _cluster_search(polygon, rects: Dict[int, tuple], required_adjacency=None, *
                 pin = p in partners[i]
                 qx2 = qx + qw
                 qy2 = qy + qh
-                same = T == pc[2]               # the plot translations did not shrink: options keep their own sets
                 opts = []
-                add = opts.append
-                for o in pc[1]:
-                    r = o[0]
+                for r, T2 in pc[1]:
                     rx, ry, rw, rh = r
                     rx2 = rx + rw
                     ry2 = ry + rh
                     if rx2 < qx or qx2 < rx or ry2 < qy or qy2 < ry:     # strictly apart: no overlap, no touch
-                        if pin:
-                            continue
-                    else:
-                        ox = rx2 > qx and qx2 > rx
-                        oy = ry2 > qy and qy2 > ry
-                        if ox and oy:
-                            continue
-                        if ((oy and (rx2 == qx or qx2 == rx)) or (ox and (ry2 == qy or qy2 == ry))) != pin:
-                            continue
-                    if same:
-                        add(o)
-                    else:
-                        T3 = o[1] & T
-                        if T3:
-                            add((r, T3))
+                        if not pin:
+                            T3 = T2 & T
+                            if T3:
+                                opts.append((r, T3))
+                        continue
+                    ox = rx2 > qx and qx2 > rx
+                    oy = ry2 > qy and qy2 > ry
+                    if ox and oy:
+                        continue
+                    if ((oy and (rx2 == qx or qx2 == rx)) or (ox and (ry2 == qy or qy2 == ry))) != pin:
+                        continue
+                    T3 = T2 & T
+                    if T3:
+                        opts.append((r, T3))
             else:
                 opts = []
                 for r in candidates(i, aj):
@@ -304,12 +334,13 @@ def _cluster_search(polygon, rects: Dict[int, tuple], required_adjacency=None, *
             if not opts:
                 return 0
             cand_list.append((i, opts, aj))
-            if len(opts) == 1:                  # cannot do better than a forced move
+            if rule == "mrv" and len(opts) == 1:
                 break
-        i, opts, _a = min(cand_list, key=lambda t: (len(t[1]),
-                                                    -sum(1 for j in partners[t[0]] if j not in placed),
-                                                    -size[t[0]][0] * size[t[0]][1]))
-        child_prev = {k: (a, o, T) for (k, o, a) in cand_list if k != i}
+        if rule == "mrv":
+            i, opts, _a = min(cand_list, key=lambda t: len(t[1]))
+        else:
+            i, opts, _a = min(cand_list, key=lambda t: len(t[1]) / (size[t[0]][0] * size[t[0]][1]))
+        child_prev = {k: (a, o) for (k, o, a) in cand_list if k != i}
         for r, T2 in opts:
             placed[i] = r
             for j in partners[i]:
@@ -342,8 +373,8 @@ def _cluster_search(polygon, rects: Dict[int, tuple], required_adjacency=None, *
             del placed[first]
     except _Timeout:
         return None, None, nodes[0]
-    except _Budget:                                 # on_solution asked to stop
-        return None, None, nodes[0]
+    except _Budget:
+        return "budget", None, nodes[0]
     if not final:
         return False, None, nodes[0]
     idx = (final & -final).bit_length() - 1
@@ -352,9 +383,64 @@ def _cluster_search(polygon, rects: Dict[int, tuple], required_adjacency=None, *
                       float(placed[i][2] * g), float(placed[i][3] * g)) for i in ids}, nodes[0]
 
 
+def _worker(rule, polygon, rects, required_adjacency, interior_ids, remaining, q):
+    """child process: one full search with the given rule, result put on the queue"""
+    t_end = None if remaining is None else time.perf_counter() + remaining
+    found, sol, n = _cluster_search(polygon, rects, required_adjacency, interior_ids=interior_ids,
+                                    t_end=t_end, rule=rule)
+    q.put((rule, found, sol, n))
+
+
+def _pack_cluster_parallel(polygon, rects, required_adjacency, interior_ids, t_end):
+    """both rules at once in two processes; the first one to decide wins and the other is stopped"""
+    import multiprocessing as mp
+    import queue as _queue
+    ctx = mp.get_context()
+    q = ctx.Queue()
+    remaining = None if t_end is None else max(0.0, t_end - time.perf_counter())
+    procs = [ctx.Process(target=_worker, daemon=True,
+                         args=(rule, polygon, rects, required_adjacency, list(interior_ids), remaining, q))
+             for rule in ("mrv", "area")]
+    for p in procs:
+        p.start()
+    got = 0
+    nodes = 0
+    try:
+        while got < 2:
+            wait = None if t_end is None else max(0.05, t_end - time.perf_counter() + 3.0)
+            try:
+                rule, found, sol, n = q.get(timeout=wait)
+            except _queue.Empty:
+                return None, None, nodes
+            got += 1
+            nodes += n
+            if found is not None:
+                return found, sol, nodes
+        return None, None, nodes
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(timeout=2)
+
+
+def _pack_cluster_sequential(polygon, rects, required_adjacency, interior_ids, t_end, first_budget):
+    """one core: both rules in turn with doubling node budgets (restarts); costs several times the better rule"""
+    total = 0
+    budget = first_budget
+    while True:
+        for rule in ("mrv", "area"):
+            found, sol, nodes = _cluster_search(polygon, rects, required_adjacency, interior_ids=interior_ids,
+                                                t_end=t_end, rule=rule, node_budget=budget)
+            total += nodes
+            if found != "budget":
+                return found, sol, total
+        budget *= 2
+
+
 def find_layouts(polygon, rects: Dict[int, tuple], required_adjacency=None, *,
-                 interior_ids: Iterable[int] = (), max_layouts=FIND_MAX_LAYOUTS, time_limit=TIME_LIMIT,
-                 per_arrangement=PER_ARRANGEMENT):
+                 interior_ids: Iterable[int] = (), max_layouts=FIND_MAX_LAYOUTS, time_limit=TIME_LIMIT, per_arrangement=PER_ARRANGEMENT, rule="mrv"):
     """Collect several valid layouts instead of one. Returns (layouts, complete, nodes).
     Every distinct arrangement of the rooms (relative positions and orientations) is visited by the search; each
     arrangement is reported at up to `per_arrangement` positions of the plot (spread evenly over all positions where
@@ -367,13 +453,13 @@ def find_layouts(polygon, rects: Dict[int, tuple], required_adjacency=None, *,
         return len(out) >= max_layouts
 
     found, _, nodes = _cluster_search(polygon, rects, required_adjacency, interior_ids=interior_ids,
-                                      t_end=_deadline(time_limit),
+                                      t_end=_deadline(time_limit), rule=rule,
                                       on_solution=cb, per_arrangement=per_arrangement)
     return out, found is False, nodes
 
 
 def diverse_layouts(polygon, rects, required_adjacency=None, *, interior_ids=(), k=DIVERSE_K, pool=DIVERSE_POOL,
-                    time_limit=TIME_LIMIT, min_diff=DIVERSE_MIN_DIFF):
+                    time_limit=TIME_LIMIT, min_diff=DIVERSE_MIN_DIFF, rule="mrv"):
     """Up to k layouts that differ from each other as much as possible. The search collects a pool of up to `pool`
     layouts (one per arrangement; time_limit seconds at most), then picks greedily: first the first layout, then
     each time the layout whose smallest difference to the ones already picked is largest. The difference of two
@@ -389,7 +475,7 @@ def diverse_layouts(polygon, rects, required_adjacency=None, *, interior_ids=(),
         return len(pooled) >= pool
 
     found, _, nodes = _cluster_search(polygon, rects, required_adjacency, interior_ids=interior_ids,
-                                      t_end=_deadline(time_limit),
+                                      t_end=_deadline(time_limit), rule=rule,
                                       on_solution=cb, per_arrangement=1)
     rel = [{i: (lay[i][0] - lay[ids[0]][0], lay[i][1] - lay[ids[0]][1], lay[i][2], lay[i][3]) for i in ids}
            for lay in pooled]
@@ -422,10 +508,25 @@ def unused_regions(polygon, placements):
 
 
 def pack_cluster(polygon, rects: Dict[int, tuple], required_adjacency=None, *,
-                 interior_ids: Iterable[int] = (), time_limit: Optional[float] = TIME_LIMIT):
-    """Cluster-first MRV solver (a single deterministic search). Returns (found, placements, nodes) with found
-    True / False / None (time limit). The search is exhaustive, so False means that no valid layout exists."""
-    return _cluster_search(polygon, rects, required_adjacency, interior_ids=interior_ids, t_end=_deadline(time_limit))
+                 interior_ids: Iterable[int] = (), time_limit: Optional[float] = TIME_LIMIT, first_budget: int = FIRST_BUDGET):
+    """Cluster-first solver. Step 1: the "fewest legal positions" rule alone for first_budget nodes, which
+    settles most instances at once. Step 2 (hard instances): the same rule and an "fewest positions per unit
+    of area" rule run at the same time in two processes, and the first search to finish decides the answer
+    (a finished search is exhaustive, so "no solution" is a proper answer). On a one-core machine step 2
+    falls back to running the two rules in turn. Returns (found, placements, nodes) with found True / False /
+    None (time limit); nodes counts step 1 plus the winning search."""
+    import os
+    t_end = _deadline(time_limit)
+    found, sol, n0 = _cluster_search(polygon, rects, required_adjacency, interior_ids=interior_ids,
+                                     t_end=t_end, rule="mrv", node_budget=first_budget)
+    if found != "budget":
+        return found, sol, n0
+    if (os.cpu_count() or 1) >= 2:
+        found, sol, n1 = _pack_cluster_parallel(polygon, rects, required_adjacency, interior_ids, t_end)
+    else:
+        found, sol, n1 = _pack_cluster_sequential(polygon, rects, required_adjacency, interior_ids, t_end,
+                                                  first_budget * 2)
+    return found, sol, n0 + n1
 
 
 # --------------------------------------------------------------------------
@@ -688,129 +789,129 @@ EXAMPLES = {
     ),
     40: dict(   # graph 1 (16.json): 7 rooms, 12 pairs, 30 x 40 plot; solvable
         polygon=[(0, 0), (30, 0), (30, 40), (0, 40)],
-        rects=dict(enumerate([(16, 13), (6, 11), (11, 11), (15, 15), (13, 13), (12, 9), (13, 13)])),
-        required_adjacency=[(0, 1), (0, 2), (0, 6), (1, 2), (1, 3), (2, 3), (2, 4), (2, 5), (2, 6), (3, 4), (4, 5), (5, 6)],
-        interior=[2],
+        rects={1: (16, 13), 2: (6, 11), 3: (11, 11), 4: (15, 15), 5: (13, 13), 6: (12, 9), 7: (13, 13)},
+        required_adjacency=[(1, 2), (1, 3), (1, 7), (2, 3), (2, 4), (3, 4), (3, 5), (3, 6), (3, 7), (4, 5), (5, 6), (6, 7)],
+        interior=[3],
     ),
     41: dict(   # graph 2 (17.json): 8 rooms, 13 pairs, 25 x 30 plot; solvable
         polygon=[(0, 0), (25, 0), (25, 30), (0, 30)],
-        rects=dict(enumerate([(5, 5), (10, 10), (6, 6), (5, 10), (8, 10), (10, 10), (10, 10), (7, 7)])),
-        required_adjacency=[(0, 1), (0, 3), (1, 2), (1, 4), (1, 5), (2, 5), (3, 4), (3, 6), (4, 5), (4, 6), (4, 7), (5, 7), (6, 7)],
-        interior=[4],
+        rects={1: (5, 5), 2: (10, 10), 3: (6, 6), 4: (5, 10), 5: (8, 10), 6: (10, 10), 7: (10, 10), 8: (7, 7)},
+        required_adjacency=[(1, 2), (1, 4), (2, 3), (2, 5), (2, 6), (3, 6), (4, 5), (4, 7), (5, 6), (5, 7), (5, 8), (6, 8), (7, 8)],
+        interior=[5],
     ),
     42: dict(   # graph 3 (18.json): 15 rooms, 28 pairs, 70 x 65 plot; solvable
         polygon=[(0, 0), (70, 0), (70, 65), (0, 65)],
-        rects=dict(enumerate([(11, 12), (7, 6), (11, 12), (11, 5), (21, 34), (11, 13), (9, 13), (20, 13), (15, 26), (17, 11), (14, 26), (14, 16), (12, 14), (9, 14), (21, 16)])),
-        required_adjacency=[(0, 1), (0, 5), (0, 6), (1, 2), (1, 8), (2, 3), (2, 8), (2, 10), (3, 4), (3, 10), (4, 10), (4, 12), (4, 13), (5, 6), (5, 7), (6, 7), (6, 8), (7, 8), (7, 9), (8, 9), (8, 10), (9, 11), (10, 11), (10, 12), (11, 14), (12, 13), (12, 14), (13, 14)],
-        interior=[6, 8, 10, 12],
+        rects={1: (11, 12), 2: (7, 6), 3: (11, 12), 4: (11, 5), 5: (21, 34), 6: (11, 13), 7: (9, 13), 8: (20, 13), 9: (15, 26), 10: (17, 11), 11: (14, 26), 12: (14, 16), 13: (12, 14), 14: (9, 14), 15: (21, 16)},
+        required_adjacency=[(1, 2), (1, 6), (1, 7), (2, 3), (2, 9), (3, 4), (3, 9), (3, 11), (4, 5), (4, 11), (5, 11), (5, 13), (5, 14), (6, 7), (6, 8), (7, 8), (7, 9), (8, 9), (8, 10), (9, 10), (9, 11), (10, 12), (11, 12), (11, 13), (12, 15), (13, 14), (13, 15), (14, 15)],
+        interior=[7, 9, 11, 13],
     ),
     43: dict(   # graph 4 (19.json): 8 rooms, 12 pairs, 40 x 35 plot; solvable
         polygon=[(0, 0), (40, 0), (40, 35), (0, 35)],
-        rects=dict(enumerate([(15, 5), (11, 13), (6, 8), (11, 14), (24, 11), (4, 11), (6, 5), (6, 5)])),
-        required_adjacency=[(0, 1), (0, 2), (0, 3), (1, 2), (1, 7), (2, 3), (2, 6), (3, 4), (4, 5), (4, 6), (5, 7), (6, 7)],
-        interior=[2, 6],
+        rects={1: (15, 5), 2: (11, 13), 3: (6, 8), 4: (11, 14), 5: (24, 11), 6: (4, 11), 7: (6, 5), 8: (6, 5)},
+        required_adjacency=[(1, 2), (1, 3), (1, 4), (2, 3), (2, 8), (3, 4), (3, 7), (4, 5), (5, 6), (5, 7), (6, 8), (7, 8)],
+        interior=[3, 7],
     ),
     44: dict(   # graph 5 (20.json): 8 rooms, 13 pairs, 20 x 35 plot; NO SOLUTION (search finished)
         polygon=[(0, 0), (20, 0), (20, 35), (0, 35)],
-        rects=dict(enumerate([(5, 5), (10, 10), (6, 6), (5, 10), (5, 10), (10, 10), (10, 10), (7, 7)])),
-        required_adjacency=[(0, 1), (0, 3), (1, 2), (1, 4), (1, 5), (2, 5), (3, 4), (3, 6), (4, 5), (4, 6), (4, 7), (5, 7), (6, 7)],
-        interior=[4],
+        rects={1: (5, 5), 2: (10, 10), 3: (6, 6), 4: (5, 10), 5: (5, 10), 6: (10, 10), 7: (10, 10), 8: (7, 7)},
+        required_adjacency=[(1, 2), (1, 4), (2, 3), (2, 5), (2, 6), (3, 6), (4, 5), (4, 7), (5, 6), (5, 7), (5, 8), (6, 8), (7, 8)],
+        interior=[5],
     ),
     45: dict(   # graph 6 (eg1_1.json): 8 rooms, 14 pairs, 30 x 40 plot; solvable
         polygon=[(0, 0), (30, 0), (30, 40), (0, 40)],
-        rects=dict(enumerate([(14, 13), (12, 11), (9, 10), (5, 7), (4, 6), (11, 12), (5, 8), (13, 12)])),
-        required_adjacency=[(0, 2), (0, 3), (0, 5), (0, 6), (0, 7), (1, 2), (1, 4), (2, 3), (2, 4), (3, 4), (3, 5), (4, 5), (5, 7), (6, 7)],
-        interior=[3],
+        rects={1: (14, 13), 2: (12, 11), 3: (9, 10), 4: (5, 7), 5: (4, 6), 6: (11, 12), 7: (5, 8), 8: (13, 12)},
+        required_adjacency=[(1, 3), (1, 4), (1, 6), (1, 7), (1, 8), (2, 3), (2, 5), (3, 4), (3, 5), (4, 5), (4, 6), (5, 6), (6, 8), (7, 8)],
+        interior=[4],
     ),
     46: dict(   # graph 7 (eg_1_2.json): 8 rooms, 14 pairs, 30 x 40 plot; solvable
         polygon=[(0, 0), (30, 0), (30, 40), (0, 40)],
-        rects=dict(enumerate([(14, 13), (12, 11), (9, 10), (5, 7), (4, 6), (11, 12), (5, 8), (13, 12)])),
-        required_adjacency=[(0, 1), (0, 2), (0, 3), (0, 5), (0, 6), (0, 7), (1, 2), (2, 3), (2, 4), (3, 4), (3, 5), (4, 5), (5, 7), (6, 7)],
-        interior=[3],
+        rects={1: (14, 13), 2: (12, 11), 3: (9, 10), 4: (5, 7), 5: (4, 6), 6: (11, 12), 7: (5, 8), 8: (13, 12)},
+        required_adjacency=[(1, 2), (1, 3), (1, 4), (1, 6), (1, 7), (1, 8), (2, 3), (3, 4), (3, 5), (4, 5), (4, 6), (5, 6), (6, 8), (7, 8)],
+        interior=[4],
     ),
     47: dict(   # graph 8 (eg1_3.json): 8 rooms, 14 pairs, 35 x 35 plot; NO SOLUTION (search finished)
         polygon=[(0, 0), (35, 0), (35, 35), (0, 35)],
-        rects=dict(enumerate([(14, 13), (12, 11), (9, 10), (5, 7), (4, 6), (11, 12), (5, 8), (13, 12)])),
-        required_adjacency=[(0, 1), (0, 2), (0, 3), (0, 5), (0, 6), (0, 7), (1, 2), (1, 4), (2, 3), (2, 4), (3, 4), (3, 5), (5, 7), (6, 7)],
-        interior=[2],
+        rects={1: (14, 13), 2: (12, 11), 3: (9, 10), 4: (5, 7), 5: (4, 6), 6: (11, 12), 7: (5, 8), 8: (13, 12)},
+        required_adjacency=[(1, 2), (1, 3), (1, 4), (1, 6), (1, 7), (1, 8), (2, 3), (2, 5), (3, 4), (3, 5), (4, 5), (4, 6), (6, 8), (7, 8)],
+        interior=[3],
     ),
     48: dict(   # graph 9 (eg1_4.json): 8 rooms, 15 pairs, 40 x 35 plot; NO SOLUTION (search finished)
         polygon=[(0, 0), (40, 0), (40, 35), (0, 35)],
-        rects=dict(enumerate([(14, 13), (12, 11), (9, 10), (5, 7), (4, 6), (11, 12), (5, 8), (13, 12)])),
-        required_adjacency=[(0, 1), (0, 2), (0, 3), (0, 6), (0, 7), (1, 2), (1, 4), (2, 3), (2, 4), (3, 4), (3, 5), (3, 7), (4, 5), (5, 7), (6, 7)],
-        interior=[2, 3],
+        rects={1: (14, 13), 2: (12, 11), 3: (9, 10), 4: (5, 7), 5: (4, 6), 6: (11, 12), 7: (5, 8), 8: (13, 12)},
+        required_adjacency=[(1, 2), (1, 3), (1, 4), (1, 7), (1, 8), (2, 3), (2, 5), (3, 4), (3, 5), (4, 5), (4, 6), (4, 8), (5, 6), (6, 8), (7, 8)],
+        interior=[3, 4],
     ),
     49: dict(   # U-shaped plot (2 reflex corners): 14 rooms, 22 pairs, hub-and-ring layout built by dissecting the plot (generator seed 411)
         polygon=[(0, 0), (60, 0), (60, 56), (40, 56), (40, 26), (20, 26), (20, 56), (0, 56)],
-        rects=dict(enumerate([(11, 26), (10, 26), (12, 20), (8, 19), (5, 26), (12, 6), (14, 14), (14, 8), (20, 5), (20, 9), (15, 16), (20, 9), (15, 15), (5, 15)])),
-        required_adjacency=[(0, 2), (0, 5), (0, 6), (0, 7), (0, 8), (1, 3), (1, 6), (1, 7), (1, 12), (2, 4), (2, 5), (2, 8), (3, 12), (3, 13), (4, 5), (4, 8), (7, 12), (8, 9), (9, 10), (11, 12), (11, 13), (12, 13)],
-        interior=[2],
+        rects={1: (11, 26), 2: (10, 26), 3: (12, 20), 4: (8, 19), 5: (5, 26), 6: (12, 6), 7: (14, 14), 8: (14, 8), 9: (20, 5), 10: (20, 9), 11: (15, 16), 12: (20, 9), 13: (15, 15), 14: (5, 15)},
+        required_adjacency=[(1, 3), (1, 6), (1, 7), (1, 8), (1, 9), (2, 4), (2, 7), (2, 8), (2, 13), (3, 5), (3, 6), (3, 9), (4, 13), (4, 14), (5, 6), (5, 9), (8, 13), (9, 10), (10, 11), (12, 13), (12, 14), (13, 14)],
+        interior=[3],
     ),
     50: dict(   # T-shaped plot (2 reflex corners): 12 rooms, 19 pairs, hub-and-ring layout built by dissecting the plot (generator seed 1908)
         polygon=[(0, 36), (22, 36), (22, 0), (46, 0), (46, 36), (68, 36), (68, 60), (0, 60)],
-        rects=dict(enumerate([(7, 36), (5, 33), (12, 20), (8, 9), (31, 18), (7, 24), (6, 24), (6, 24), (18, 7), (18, 7), (18, 5), (18, 5)])),
-        required_adjacency=[(0, 1), (0, 2), (0, 5), (2, 3), (3, 5), (3, 7), (4, 5), (5, 7), (6, 8), (6, 9), (6, 10), (6, 11), (7, 8), (7, 9), (7, 10), (7, 11), (8, 9), (8, 11), (10, 11)],
-        interior=[8, 11],
+        rects={1: (7, 36), 2: (5, 33), 3: (12, 20), 4: (8, 9), 5: (31, 18), 6: (7, 24), 7: (6, 24), 8: (6, 24), 9: (18, 7), 10: (18, 7), 11: (18, 5), 12: (18, 5)},
+        required_adjacency=[(1, 2), (1, 3), (1, 6), (3, 4), (4, 6), (4, 8), (5, 6), (6, 8), (7, 9), (7, 10), (7, 11), (7, 12), (8, 9), (8, 10), (8, 11), (8, 12), (9, 10), (9, 12), (11, 12)],
+        interior=[9, 12],
     ),
     51: dict(   # S-shaped plot (2 reflex corners): 15 rooms, 23 pairs, hub-and-ring layout built by dissecting the plot (generator seed 3681)
         polygon=[(0, 0), (50, 0), (50, 26), (76, 26), (76, 70), (26, 70), (26, 44), (0, 44)],
-        rects=dict(enumerate([(26, 8), (24, 13), (26, 10), (9, 13), (15, 8), (5, 14), (21, 18), (15, 27), (24, 15), (26, 12), (11, 27), (5, 29), (26, 5), (19, 7), (16, 18)])),
-        required_adjacency=[(0, 4), (1, 2), (1, 3), (1, 6), (2, 6), (2, 12), (3, 4), (5, 6), (6, 9), (6, 10), (6, 12), (7, 8), (7, 9), (7, 10), (7, 11), (8, 11), (9, 10), (9, 11), (9, 12), (11, 12), (11, 13), (11, 14), (13, 14)],
-        interior=[9],
+        rects={1: (26, 8), 2: (24, 13), 3: (26, 10), 4: (9, 13), 5: (15, 8), 6: (5, 14), 7: (21, 18), 8: (15, 27), 9: (24, 15), 10: (26, 12), 11: (11, 27), 12: (5, 29), 13: (26, 5), 14: (19, 7), 15: (16, 18)},
+        required_adjacency=[(1, 5), (2, 3), (2, 4), (2, 7), (3, 7), (3, 13), (4, 5), (6, 7), (7, 10), (7, 11), (7, 13), (8, 9), (8, 10), (8, 11), (8, 12), (9, 12), (10, 11), (10, 12), (10, 13), (12, 13), (12, 14), (12, 15), (14, 15)],
+        interior=[10],
     ),
     52: dict(   # staircase plot (2 reflex corners): 15 rooms, 25 pairs, hub-and-ring layout built by dissecting the plot (generator seed 755)
         polygon=[(0, 0), (72, 0), (72, 20), (54, 20), (54, 38), (36, 38), (36, 56), (0, 56)],
-        rects=dict(enumerate([(5, 29), (14, 5), (11, 9), (19, 5), (17, 5), (5, 13), (6, 9), (5, 9), (31, 7), (24, 35), (12, 14), (18, 13), (18, 11), (18, 6), (18, 14)])),
-        required_adjacency=[(0, 4), (0, 5), (0, 8), (0, 12), (1, 2), (1, 3), (2, 3), (2, 4), (2, 7), (3, 4), (3, 8), (4, 6), (4, 7), (4, 8), (4, 11), (4, 12), (6, 7), (6, 11), (8, 9), (10, 12), (11, 12), (11, 13), (11, 14), (12, 14), (13, 14)],
-        interior=[4],
+        rects={1: (5, 29), 2: (14, 5), 3: (11, 9), 4: (19, 5), 5: (17, 5), 6: (5, 13), 7: (6, 9), 8: (5, 9), 9: (31, 7), 10: (24, 35), 11: (12, 14), 12: (18, 13), 13: (18, 11), 14: (18, 6), 15: (18, 14)},
+        required_adjacency=[(1, 5), (1, 6), (1, 9), (1, 13), (2, 3), (2, 4), (3, 4), (3, 5), (3, 8), (4, 5), (4, 9), (5, 7), (5, 8), (5, 9), (5, 12), (5, 13), (7, 8), (7, 12), (9, 10), (11, 13), (12, 13), (12, 14), (12, 15), (13, 15), (14, 15)],
+        interior=[5],
     ),
     53: dict(   # plus-shaped plot (4 reflex corners): 14 rooms, 24 pairs, hub-and-ring layout built by dissecting the plot (generator seed 1075)
         polygon=[(22, 0), (46, 0), (46, 22), (68, 22), (68, 46), (46, 46), (46, 68), (22, 68), (22, 46), (0, 46), (0, 22), (22, 22)],
-        rects=dict(enumerate([(22, 15), (15, 18), (9, 23), (24, 8), (9, 19), (15, 5), (10, 14), (15, 5), (22, 10), (9, 12), (9, 14), (5, 19), (17, 12), (17, 12)])),
-        required_adjacency=[(0, 2), (0, 5), (1, 2), (1, 3), (1, 5), (1, 8), (1, 10), (2, 3), (2, 5), (2, 12), (2, 13), (3, 4), (3, 6), (3, 8), (3, 13), (4, 7), (5, 10), (6, 7), (8, 9), (8, 10), (9, 10), (11, 12), (11, 13), (12, 13)],
-        interior=[1],
+        rects={1: (22, 15), 2: (15, 18), 3: (9, 23), 4: (24, 8), 5: (9, 19), 6: (15, 5), 7: (10, 14), 8: (15, 5), 9: (22, 10), 10: (9, 12), 11: (9, 14), 12: (5, 19), 13: (17, 12), 14: (17, 12)},
+        required_adjacency=[(1, 3), (1, 6), (2, 3), (2, 4), (2, 6), (2, 9), (2, 11), (3, 4), (3, 6), (3, 13), (3, 14), (4, 5), (4, 7), (4, 9), (4, 14), (5, 8), (6, 11), (7, 8), (9, 10), (9, 11), (10, 11), (12, 13), (12, 14), (13, 14)],
+        interior=[2],
     ),
     54: dict(   # staircase plot (2 reflex corners): 12 rooms, 19 pairs, hub-and-ring layout built by dissecting the plot (generator seed 4042)
         polygon=[(0, 0), (72, 0), (72, 20), (54, 20), (54, 38), (36, 38), (36, 56), (0, 56)],
-        rects=dict(enumerate([(36, 41), (17, 7), (13, 8), (14, 7), (7, 8), (5, 7), (6, 8), (10, 8), (18, 20), (9, 11), (5, 9), (14, 16)])),
-        required_adjacency=[(0, 2), (0, 4), (0, 6), (0, 7), (0, 8), (0, 9), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (2, 4), (2, 6), (3, 6), (3, 7), (4, 5), (6, 7), (8, 11), (10, 11)],
-        interior=[2, 6],
+        rects={1: (36, 41), 2: (17, 7), 3: (13, 8), 4: (14, 7), 5: (7, 8), 6: (5, 7), 7: (6, 8), 8: (10, 8), 9: (18, 20), 10: (9, 11), 11: (5, 9), 12: (14, 16)},
+        required_adjacency=[(1, 3), (1, 5), (1, 7), (1, 8), (1, 9), (1, 10), (2, 3), (2, 4), (2, 5), (2, 6), (2, 7), (3, 5), (3, 7), (4, 7), (4, 8), (5, 6), (7, 8), (9, 12), (11, 12)],
+        interior=[3, 7],
     ),
     55: dict(   # H-shaped plot (4 reflex corners): 14 rooms, 28 pairs, 2-connected, fill 0.79, hub-and-ring layout (generator seed 8063)
         polygon=[(0, 0), (22, 0), (22, 24), (44, 24), (44, 0), (66, 0), (66, 64), (44, 64), (44, 40), (22, 40), (22, 64), (0, 64)],
-        rects=dict(enumerate([(9, 25), (9, 14), (9, 12), (13, 26), (13, 10), (22, 9), (22, 7), (10, 22), (6, 34), (6, 34), (8, 25), (10, 12), (8, 5), (14, 17)])),
-        required_adjacency=[(0, 2), (0, 3), (0, 5), (1, 2), (1, 4), (1, 6), (2, 3), (2, 4), (2, 5), (2, 6), (3, 4), (5, 6), (5, 9), (5, 10), (5, 12), (6, 9), (7, 8), (7, 9), (7, 11), (7, 12), (7, 13), (8, 11), (8, 13), (9, 11), (9, 12), (10, 12), (10, 13), (12, 13)],
-        interior=[2, 7, 12],
+        rects={1: (9, 25), 2: (9, 14), 3: (9, 12), 4: (13, 26), 5: (13, 10), 6: (22, 9), 7: (22, 7), 8: (10, 22), 9: (6, 34), 10: (6, 34), 11: (8, 25), 12: (10, 12), 13: (8, 5), 14: (14, 17)},
+        required_adjacency=[(1, 3), (1, 4), (1, 6), (2, 3), (2, 5), (2, 7), (3, 4), (3, 5), (3, 6), (3, 7), (4, 5), (6, 7), (6, 10), (6, 11), (6, 13), (7, 10), (8, 9), (8, 10), (8, 12), (8, 13), (8, 14), (9, 12), (9, 14), (10, 12), (10, 13), (11, 13), (11, 14), (13, 14)],
+        interior=[3, 8, 13],
     ),
     56: dict(   # S-shaped plot (2 reflex corners): 13 rooms, 25 pairs, 2-connected, fill 0.68, hub-and-ring layout (generator seed 348)
         polygon=[(0, 0), (50, 0), (50, 26), (76, 26), (76, 70), (26, 70), (26, 44), (0, 44)],
-        rects=dict(enumerate([(18, 15), (18, 11), (5, 26), (11, 10), (11, 16), (19, 18), (7, 18), (15, 14), (18, 17), (19, 16), (19, 10), (31, 5), (31, 6)])),
-        required_adjacency=[(0, 1), (0, 4), (0, 8), (0, 9), (1, 3), (1, 4), (2, 3), (2, 4), (2, 5), (2, 6), (3, 4), (4, 6), (4, 9), (5, 6), (6, 9), (6, 10), (7, 10), (7, 12), (8, 9), (8, 10), (8, 11), (9, 10), (10, 11), (10, 12), (11, 12)],
-        interior=[4, 9],
+        rects={1: (18, 15), 2: (18, 11), 3: (5, 26), 4: (11, 10), 5: (11, 16), 6: (19, 18), 7: (7, 18), 8: (15, 14), 9: (18, 17), 10: (19, 16), 11: (19, 10), 12: (31, 5), 13: (31, 6)},
+        required_adjacency=[(1, 2), (1, 5), (1, 9), (1, 10), (2, 4), (2, 5), (3, 4), (3, 5), (3, 6), (3, 7), (4, 5), (5, 7), (5, 10), (6, 7), (7, 10), (7, 11), (8, 11), (8, 13), (9, 10), (9, 11), (9, 12), (10, 11), (11, 12), (11, 13), (12, 13)],
+        interior=[5, 10],
     ),
     57: dict(   # T-shaped plot (2 reflex corners): 13 rooms, 24 pairs, 2-connected, fill 0.80, hub-and-ring layout (generator seed 2119)
         polygon=[(0, 36), (22, 36), (22, 0), (46, 0), (46, 36), (68, 36), (68, 60), (0, 60)],
-        rects=dict(enumerate([(10, 30), (14, 10), (15, 16), (26, 8), (40, 5), (22, 8), (15, 11), (10, 7), (11, 11), (13, 8), (7, 8), (13, 11), (13, 5)])),
-        required_adjacency=[(0, 1), (0, 6), (0, 8), (1, 6), (1, 11), (2, 5), (2, 10), (2, 11), (2, 12), (3, 4), (3, 9), (4, 5), (4, 6), (4, 7), (4, 8), (4, 9), (4, 12), (5, 9), (5, 10), (5, 12), (6, 8), (6, 11), (7, 8), (11, 12)],
-        interior=[6, 12],
+        rects={1: (10, 30), 2: (14, 10), 3: (15, 16), 4: (26, 8), 5: (40, 5), 6: (22, 8), 7: (15, 11), 8: (10, 7), 9: (11, 11), 10: (13, 8), 11: (7, 8), 12: (13, 11), 13: (13, 5)},
+        required_adjacency=[(1, 2), (1, 7), (1, 9), (2, 7), (2, 12), (3, 6), (3, 11), (3, 12), (3, 13), (4, 5), (4, 10), (5, 6), (5, 7), (5, 8), (5, 9), (5, 10), (5, 13), (6, 10), (6, 11), (6, 13), (7, 9), (7, 12), (8, 9), (12, 13)],
+        interior=[7, 13],
     ),
     58: dict(   # U-shaped plot (2 reflex corners): 10 rooms, 19 pairs, 2-connected, fill 0.74, hub-and-ring layout (generator seed 6276)
         polygon=[(0, 0), (60, 0), (60, 56), (40, 56), (40, 26), (20, 26), (20, 56), (0, 56)],
-        rects=dict(enumerate([(34, 26), (9, 14), (6, 20), (9, 12), (5, 21), (11, 5), (6, 6), (6, 14), (6, 7), (20, 24)])),
-        required_adjacency=[(0, 1), (0, 3), (1, 3), (1, 4), (2, 6), (2, 7), (2, 8), (3, 4), (3, 5), (3, 9), (4, 5), (4, 7), (4, 8), (5, 6), (5, 8), (5, 9), (6, 8), (6, 9), (7, 8)],
-        interior=[5, 8],
+        rects={1: (34, 26), 2: (9, 14), 3: (6, 20), 4: (9, 12), 5: (5, 21), 6: (11, 5), 7: (6, 6), 8: (6, 14), 9: (6, 7), 10: (20, 24)},
+        required_adjacency=[(1, 2), (1, 4), (2, 4), (2, 5), (3, 7), (3, 8), (3, 9), (4, 5), (4, 6), (4, 10), (5, 6), (5, 8), (5, 9), (6, 7), (6, 9), (6, 10), (7, 9), (7, 10), (8, 9)],
+        interior=[6, 9],
     ),
     59: dict(   # plus-shaped plot (4 reflex corners): 13 rooms, 25 pairs, 2-connected, fill 0.79, hub-and-ring layout (generator seed 346)
         polygon=[(22, 0), (46, 0), (46, 22), (68, 22), (68, 46), (46, 46), (46, 68), (22, 68), (22, 46), (0, 46), (0, 22), (22, 22)],
-        rects=dict(enumerate([(21, 16), (14, 15), (14, 13), (14, 10), (10, 12), (10, 11), (17, 9), (7, 9), (22, 5), (6, 15), (16, 19), (20, 6), (10, 18)])),
-        required_adjacency=[(0, 6), (0, 7), (1, 3), (1, 5), (2, 3), (2, 4), (2, 5), (2, 6), (2, 10), (3, 5), (3, 10), (4, 5), (4, 6), (4, 7), (4, 12), (5, 12), (6, 7), (6, 8), (6, 10), (7, 11), (7, 12), (8, 9), (8, 10), (9, 10), (11, 12)],
-        interior=[2, 4],
+        rects={1: (21, 16), 2: (14, 15), 3: (14, 13), 4: (14, 10), 5: (10, 12), 6: (10, 11), 7: (17, 9), 8: (7, 9), 9: (22, 5), 10: (6, 15), 11: (16, 19), 12: (20, 6), 13: (10, 18)},
+        required_adjacency=[(1, 7), (1, 8), (2, 4), (2, 6), (3, 4), (3, 5), (3, 6), (3, 7), (3, 11), (4, 6), (4, 11), (5, 6), (5, 7), (5, 8), (5, 13), (6, 13), (7, 8), (7, 9), (7, 11), (8, 12), (8, 13), (9, 10), (9, 11), (10, 11), (12, 13)],
+        interior=[3, 5],
     ),
     60: dict(   # staircase plot (2 reflex corners): 13 rooms, 25 pairs, 2-connected, fill 0.74, hub-and-ring layout (generator seed 187)
         polygon=[(0, 0), (72, 0), (72, 20), (54, 20), (54, 38), (36, 38), (36, 56), (0, 56)],
-        rects=dict(enumerate([(30, 9), (30, 8), (30, 7), (21, 10), (6, 31), (6, 16), (9, 10), (6, 9), (30, 10), (18, 14), (18, 10), (7, 14), (5, 14)])),
-        required_adjacency=[(0, 2), (0, 5), (0, 7), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (2, 5), (3, 6), (3, 8), (4, 5), (4, 6), (4, 8), (4, 9), (5, 7), (5, 9), (5, 10), (5, 11), (6, 8), (7, 11), (9, 10), (10, 11), (10, 12), (11, 12)],
-        interior=[5, 6],
+        rects={1: (30, 9), 2: (30, 8), 3: (30, 7), 4: (21, 10), 5: (6, 31), 6: (6, 16), 7: (9, 10), 8: (6, 9), 9: (30, 10), 10: (18, 14), 11: (18, 10), 12: (7, 14), 13: (5, 14)},
+        required_adjacency=[(1, 3), (1, 6), (1, 8), (2, 3), (2, 4), (2, 5), (2, 6), (2, 7), (3, 6), (4, 7), (4, 9), (5, 6), (5, 7), (5, 9), (5, 10), (6, 8), (6, 10), (6, 11), (6, 12), (7, 9), (8, 12), (10, 11), (11, 12), (11, 13), (12, 13)],
+        interior=[6, 7],
     ),
 }
 
@@ -1019,6 +1120,23 @@ def run_example(choice, time_limit=TIME_LIMIT, required_adjacency=None):
     adj = ex.get("required_adjacency") if required_adjacency is None else required_adjacency
     return _solve_and_report(str(choice), ex["polygon"], ex["rects"], adj, time_limit,
                              interior_ids=ex.get("interior", ()), labels=ex.get("labels"))[0]
+
+
+def select_diverse(layouts, k):
+    """Pick k layouts that differ from each other as much as possible (farthest-point choice). The distance of two
+    layouts is the sum over rooms of how far the room's corner moved plus any change of the room's shape (rotation)."""
+    if len(layouts) <= k:
+        return list(layouts)
+    def dist(p, q):
+        return sum(abs(p[i][0] - q[i][0]) + abs(p[i][1] - q[i][1]) + abs(p[i][2] - q[i][2]) + abs(p[i][3] - q[i][3])
+                   for i in p)
+    chosen = [0]
+    d = [dist(layouts[0], l) for l in layouts]
+    while len(chosen) < k:
+        nxt = max(range(len(layouts)), key=lambda i: d[i])
+        chosen.append(nxt)
+        d = [min(d[i], dist(layouts[nxt], layouts[i])) for i in range(len(layouts))]
+    return [layouts[i] for i in chosen]
 
 
 def _more_layouts(label, polygon, rects, adj, interior, labels=None):
