@@ -97,11 +97,25 @@ def solve(data):
     rects = {int(k): (float(v[0]), float(v[1])) for k, v in data["rects"].items()}
     adj = {tuple(sorted((int(a), int(b)))) for a, b in data["adjacency"]}
     interior = {int(i) for i in data.get("interior", [])}
-    tl = float(data.get("time_limit", 30))
+    tl = float(data.get("time_limit", 60))
 
     errs, warns, info = validate(poly, rects, adj, interior)
     if errs:
         return {"status": "invalid", "errors": errs}
+
+    if "more_count" in data:
+        count = max(1, min(int(data["more_count"]), getattr(rp, "MORE_MAX", 10)))
+        initial = {int(i): tuple(v) for i, v in data["initial_layout"].items()}
+        t0 = time.perf_counter()
+        pool, complete, nodes = rp.find_layouts(
+            poly, rects, sorted(adj), interior_ids=interior,
+            max_layouts=getattr(rp, "MORE_POOL", 300), time_limit=tl, per_arrangement=1)
+        # Seed the existing diversity selector with the initial solution so it
+        # returns only alternatives sufficiently different from that solution.
+        chosen = rp.pick_diverse([initial] + pool, k=count + 1)[1:]
+        return {"status": "multiple", "seconds": round(time.perf_counter()-t0, 2),
+                "nodes": nodes, "collected": len(pool), "complete": complete,
+                "requested": count, "layouts": [layout_details(poly, rects, adj, interior, sol) for sol in chosen]}
 
     t0 = time.time()
     found, sol, nodes = rp.pack_cluster(poly, rects, sorted(adj), interior_ids=interior, time_limit=tl)
@@ -109,13 +123,19 @@ def solve(data):
     out = {"status": {True: "solved", False: "none", None: "timeout"}[found],
            "nodes": nodes, "seconds": round(dt, 2), "info": info}
     if found:
-        out["placements"] = {str(i): list(map(float, p)) for i, p in sol.items()}
-        v = rp._verify(poly, sol, rects, sorted(adj), interior) or (0, 0, 0, 0)
-        out["verify"] = {"overlaps": v[0], "outside": v[1], "wrong_adj": v[2], "int_touch": v[3]}
-        left = Polygon(poly).difference(unary_union(
-            [box(x, y, x + w, y + h) for x, y, w, h in sol.values()]))
-        geoms = list(left.geoms) if left.geom_type in ("MultiPolygon", "GeometryCollection") else [left]
-        out["hole"] = [list(g.exterior.coords) for g in geoms if g.geom_type == "Polygon" and g.area > 1e-9]
+        out.update(layout_details(poly, rects, adj, interior, sol))
+    return out
+
+
+def layout_details(poly, rects, adj, interior, sol):
+    out = {}
+    out["placements"] = {str(i): list(map(float, p)) for i, p in sol.items()}
+    v = rp._verify(poly, sol, rects, sorted(adj), interior) or (0, 0, 0, 0)
+    out["verify"] = {"overlaps": v[0], "outside": v[1], "wrong_adj": v[2], "int_touch": v[3]}
+    left = Polygon(poly).difference(unary_union(
+        [box(x, y, x + w, y + h) for x, y, w, h in sol.values()]))
+    geoms = list(left.geoms) if left.geom_type in ("MultiPolygon", "GeometryCollection") else [left]
+    out["hole"] = [list(g.exterior.coords) for g in geoms if g.geom_type == "Polygon" and g.area > 1e-9]
     return out
 
 
@@ -315,9 +335,10 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px}.opts label{displ
  </section>
 
  <section><h2>Run</h2>
-  <div class="row"><label>Time limit <input type="number" id="tl" value="30" min="1"> s</label>
+  <div class="row"><label>Time limit <input type="number" id="tl" value="60" min="1"> s</label>
    <select id="exSel" style="width:auto"><option value="">Load example…</option></select>
    <button id="save">Save</button><button id="load">Load</button><input type="file" id="file" accept=".json" style="display:none"></div>
+   <div class="mut" id="exampleNote" aria-live="polite"></div>
   <div id="problems"></div>
   <div class="row"><button class="primary" id="run">Run</button><span class="mut" id="runStat"></span></div>
  </section>
@@ -343,6 +364,7 @@ const $=id=>document.getElementById(id);
 let rooms=[{w:5,h:5,i:false},{w:5,h:5,i:false},{w:5,h:5,i:false},{w:5,h:5,i:false}];
 let adj=new Set(["0-1","0-3","1-2","2-3"]);
 let mode="L", timer=null;
+let exampleBase=null;
 const key=(a,b)=>a<b?a+"-"+b:b+"-"+a;
 
 function polygon(){
@@ -377,7 +399,7 @@ function renderRooms(){
  rooms.forEach((r,i)=>{const tr=document.createElement("tr");
   let ticks="";for(let j=0;j<n;j++)ticks+=j===i?`<td style="background:var(--bg)"></td>`:`<td style="text-align:center"><input type="checkbox" data-a="${i}" data-b="${j}" ${adj.has(key(i,j))?"checked":""}></td>`;
   tr.innerHTML=`<td><button class="x" title="remove room ${i}">✕</button></td><td><b>${i}</b></td><td><input type="text" class="nm" style="width:110px" placeholder="optional"></td><td><input type="number" min="0" step="any" value="${r.w}"></td><td><input type="number" min="0" step="any" value="${r.h}"></td><td><input type="checkbox" class="int" ${r.i?"checked":""}></td><td style="border-left:2px solid var(--line)"></td>${ticks}`;
-  const [w,h]=tr.querySelectorAll("input[type=number]"),c=tr.querySelector("input.int"),nm=tr.querySelector("input.nm");nm.value=r.n||"";nm.oninput=()=>{r.n=nm.value;heads()};
+  const [w,h]=tr.querySelectorAll("input[type=number]"),c=tr.querySelector("input.int"),nm=tr.querySelector("input.nm");nm.value=r.n||"";nm.oninput=()=>{r.n=nm.value;heads();updateExampleNote()};
   w.oninput=()=>{r.w=+w.value;changed();heads()};h.oninput=()=>{r.h=+h.value;changed();heads()};c.onchange=()=>{r.i=c.checked;changed()};
   tr.querySelector(".x").onclick=()=>{removeRoom(i)};
   tr.querySelectorAll("input[data-a]").forEach(t=>t.onchange=()=>{const k=key(+t.dataset.a,+t.dataset.b);t.checked?adj.add(k):adj.delete(k);syncTicks();changed()});
@@ -424,7 +446,33 @@ function payload(){
   interior:rooms.map((r,i)=>r.i?i:-1).filter(i=>i>=0),time_limit:+$("tl").value,
   options:{}}
 }
+function exampleChanges(base, now){
+ const notes=[], same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ if(!same(base.polygon,now.polygon))notes.push("plot changed");
+ const oldIds=Object.keys(base.rects),newIds=Object.keys(now.rects);
+ if(oldIds.length!==newIds.length)notes.push(`room count ${oldIds.length} → ${newIds.length}`);
+ const common=oldIds.filter(i=>Object.hasOwn(now.rects,i));
+ const sizes=common.filter(i=>!same(base.rects[i],now.rects[i]));
+ if(sizes.length)notes.push("dimensions changed: room(s) "+sizes.join(", "));
+ const labels=common.filter(i=>(base.labels[i]||"")!==(now.labels[i]||""));
+ if(labels.length)notes.push("labels changed: room(s) "+labels.join(", "));
+ const pairs=p=>new Set(p.adjacency.map(([a,b])=>key(a,b)));
+ const a=pairs(base),b=pairs(now);
+ const added=[...b].filter(k=>!a.has(k)),removed=[...a].filter(k=>!b.has(k));
+ if(added.length||removed.length)notes.push(`adjacency: +${added.length}, −${removed.length} pairs`);
+ if(!same([...base.interior].sort(),[...now.interior].sort()))notes.push("interior rooms changed");
+ if(base.time_limit!==now.time_limit)notes.push(`time limit ${base.time_limit} → ${now.time_limit} s`);
+ return notes;
+}
+function updateExampleNote(){
+ const id=$("exSel").value;
+ if(!id||!exampleBase){$("exampleNote").textContent="";return}
+ const notes=exampleChanges(exampleBase,payload());
+ $("exampleNote").textContent=notes.length?`Example ${id} modified: ${notes.join("; ")}.`:"";
+}
+$("tl").addEventListener("input",updateExampleNote);
 function changed(){
+ updateExampleNote();
  const t=rooms.reduce((s,r)=>s+r.w*r.h,0);$("roomArea").textContent=rooms.length+" rooms · area "+(+t.toFixed(4));
  drawPlot();drawGraph();clearTimeout(timer);timer=setTimeout(check,250)}
 async function check(){
@@ -475,9 +523,14 @@ function resultHtml(r){
  const res=r.res,p=r.p;
  if(res.status==="invalid")return res.errors.map(e=>`<div class="msg bad">${esc(e)}</div>`).join("");
  const stats=`<div class="stats"><div><b>${res.seconds}s</b>time</div><div><b>${res.nodes}</b>search nodes</div></div>`;
+ if(res.status==="multiple"){
+  const note=`<div class="msg ${res.layouts.length?"ok":"warn"}">Found ${res.layouts.length} of ${res.requested} requested additional layouts. Collected ${res.collected} candidates; ${res.complete?"search completed":"search stopped at a limit"}. The diversity rule may return fewer than requested.</div>`;
+  return note+stats+res.layouts.map((lay,i)=>`<h3>Alternative ${i+1}</h3><div class="mut">Checked: ${lay.verify.overlaps} overlaps, ${lay.verify.outside} outside, ${lay.verify.wrong_adj} wrong adjacencies, ${lay.verify.int_touch} interior boundary contacts.</div>`+drawResult(lay,p,r.n+"_"+i)).join("");
+ }
  if(res.status==="solved"){const v=res.verify;
   return `<div class="msg ok"><b>Layout found.</b> Checked: ${v.overlaps} overlaps, ${v.outside} outside the plot, ${v.wrong_adj} wrong touch/no-touch pairs, ${v.int_touch} interior rooms touching the wall.</div>`+stats+drawResult(res,p,r.n)+
-   `<div class="mut" style="margin-top:6px">Blue = ordinary room, orange = interior room, hatched = unused space.</div>`}
+   `<div class="mut" style="margin-top:6px">Blue = ordinary room, orange = interior room, hatched = unused space.</div>`+
+   `<div class="row"><label>Additional layouts <input id="moreCount${r.n}" type="number" min="1" max="10" value="3"></label><button data-more="${r.n}">Find more layouts</button></div><div class="mut">Uses this result's original input and time limit; only sufficiently different layouts are shown.</div>`}
  if(res.status==="none")
   return `<div class="msg warn"><b>No valid layout exists.</b> The search ran to completion and covered every case (rooms placed on whole units).</div>`+stats;
  return `<div class="msg warn"><b>Timed out</b> after ${res.seconds}s. Undecided. Try a longer time limit.</div>`+stats;
@@ -487,7 +540,7 @@ function runHtml(r){
  if(r.state==="running"){head="running";body=`<div class="mut">Searching…</div>`}
  else if(r.state==="stopped"){head="stopped";body=`<div class="msg warn">Stopped before it finished.</div>`}
  else{head="";body=resultHtml(r)}
- return `<h3><span>${rooms_n} rooms</span><span>${head}</span></h3>${body}`;
+ return `<h3><span>${r.p.more_count?"Additional layouts · ":""}${rooms_n} rooms</span><span>${head}</span></h3>${body}`;
 }
 function renderRuns(){
  const box=$("runs");
@@ -516,6 +569,21 @@ $("run").onclick=async()=>{
  if(!poller)poller=setInterval(poll,700);
 };
 $("runs").onclick=async e=>{
+ const more=e.target.dataset.more;
+ if(more){
+  const base=runs.find(x=>x.n===+more);
+  if(!base||base.res?.status!=="solved"||runs.some(x=>x.state==="running"))return;
+  const count=+$(`moreCount${more}`).value;
+  if(!Number.isInteger(count)||count<1||count>10){$(`moreCount${more}`).reportValidity();return;}
+  e.target.disabled=true;
+  const p={...base.p,more_count:count,initial_layout:base.res.placements};let result;
+  try{result=await (await fetch("/start",{method:"POST",body:JSON.stringify(p)})).json()}catch(err){result={errors:[String(err)]}}
+  e.target.disabled=false;
+  if(result.errors||!result.job){$("runStat").textContent=(result.errors||["Could not start search."])[0];return;}
+  const nr={n:++runSeq,job:result.job,p,state:"running",secs:0};runs=[base,nr];renderRuns();lockUI(nr);
+  if(!poller)poller=setInterval(poll,700);
+  return;
+ }
  const st=e.target.dataset.stop,del=e.target.dataset.del;
  if(st){await fetch("/stop",{method:"POST",body:JSON.stringify({job:st})});const r=runs.find(x=>x.job===st);if(r){r.state="stopped";renderOne(r)}}
  
@@ -527,15 +595,39 @@ $("tabC").onclick=()=>{mode="C";if(!$("corners").value)$("corners").value=polygo
 $("addRoom").onclick=()=>{rooms.push({w:3,h:3,i:false});renderRooms();changed()};
 $("qadd").onclick=()=>{for(let k=0;k<+$("qn").value;k++)rooms.push({w:+$("qw").value,h:+$("qh").value,i:false});renderRooms();changed()};
 function setState(d){
+ $("tl").value=d.time_limit??60;
  mode="C";$("tabC").onclick();$("corners").value=d.polygon.map(q=>q.join(",")).join("\n");
  const n=Math.max(...Object.keys(d.rects).map(Number))+1;
  rooms=[];for(let i=0;i<n;i++){const r=d.rects[i]||[1,1];rooms.push({w:r[0],h:r[1],i:(d.interior||[]).includes(i),n:(d.labels||{})[i]||""})}
  adj=new Set(d.adjacency.map(([a,b])=>key(a,b)));gpos={};renderRooms();changed()}
-$("save").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(payload(),null,1)],{type:"application/json"}));a.download="packer_example.json";a.click()};
+$("save").onclick = () => {
+    const p = payload();
+    const content = "{\n" +
+        Object.entries(p).map(([k, v]) =>
+            "  " + JSON.stringify(k) + ": " + JSON.stringify(v)
+        ).join(",\n") +
+        "\n}\n";
+
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(
+        new Blob([content], {type: "application/json"})
+    );
+    a.download = "packer_example.json";
+    a.click();
+};
 $("load").onclick=()=>$("file").click();
-$("file").onchange=async e=>{const f=e.target.files[0];if(f)setState(JSON.parse(await f.text()))};
+$("file").onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ try{const d=JSON.parse(await f.text());$("exSel").value="";exampleBase=null;setState(d)}
+ catch(err){$("runStat").textContent="Could not load file: "+err.message}
+ finally{e.target.value=""}
+};
 fetch("/examples").then(r=>r.json()).then(ex=>{for(const k in ex){const o=document.createElement("option");o.value=k;o.textContent=`Example ${k} (${Object.keys(ex[k].rects).length} rooms)`;$("exSel").appendChild(o)}
- $("exSel").onchange=()=>{if($("exSel").value)setState(ex[$("exSel").value])}});
+ $("exSel").onchange=()=>{
+  const id=$("exSel").value;exampleBase=null;
+  if(id){setState(ex[id]);exampleBase=payload()}
+  updateExampleNote();
+ }});
 renderRooms();changed();
 </script></body></html>
 """
