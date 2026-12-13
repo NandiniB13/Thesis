@@ -98,6 +98,7 @@ def solve(data):
     adj = {tuple(sorted((int(a), int(b)))) for a, b in data["adjacency"]}
     interior = {int(i) for i in data.get("interior", [])}
     tl = float(data.get("time_limit", 60))
+    hole_free = data.get("hole_free", False) is True
 
     errs, warns, info = validate(poly, rects, adj, interior)
     if errs:
@@ -109,7 +110,7 @@ def solve(data):
         t0 = time.perf_counter()
         pool, complete, nodes = rp.find_layouts(
             poly, rects, sorted(adj), interior_ids=interior,
-            max_layouts=getattr(rp, "MORE_POOL", 300), time_limit=tl, per_arrangement=1)
+            max_layouts=getattr(rp, "MORE_POOL", 300), time_limit=tl, per_arrangement=1, hole_free=hole_free)
         # Seed the existing diversity selector with the initial solution so it
         # returns only alternatives sufficiently different from that solution.
         chosen = rp.pick_diverse([initial] + pool, k=count + 1)[1:]
@@ -118,7 +119,7 @@ def solve(data):
                 "requested": count, "layouts": [layout_details(poly, rects, adj, interior, sol) for sol in chosen]}
 
     t0 = time.time()
-    found, sol, nodes = rp.pack_cluster(poly, rects, sorted(adj), interior_ids=interior, time_limit=tl)
+    found, sol, nodes = rp.pack_cluster(poly, rects, sorted(adj), interior_ids=interior, time_limit=tl, hole_free=hole_free)
     dt = time.time() - t0
     out = {"status": {True: "solved", False: "none", None: "timeout"}[found],
            "nodes": nodes, "seconds": round(dt, 2), "info": info}
@@ -331,7 +332,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px}.opts label{displ
  <section><h2>2 · Rooms <span><span class="mut" id="roomArea"></span> <button class="ghost" id="addRoom">+ add room</button></span></h2>
   <div style="overflow-x:auto"><table id="rooms"><thead></thead><tbody></tbody></table></div>
   <div class="row"><b>Add a room:</b> <label>width <input type="number" id="qw" value="3" min="0" step="any" style="width:60px"></label> <label>height <input type="number" id="qh" value="3" min="0" step="any" style="width:60px"></label> <label>copies <input type="number" id="qn" value="1" min="1" style="width:50px"></label> <button id="qadd">Add</button></div>
-  <div class="mut">Tick a box if the room in that row and the room in that column must share a wall (ticks are mirrored). Unticked pairs must NOT touch. Rooms may be rotated. "Interior" = touches the plot boundary nowhere, not even at a corner. Other rooms may or may not touch it. Leftover space can be any shape.</div>
+  <div class="mut">Tick a box if the room in that row and the room in that column must share a wall (ticks are mirrored). Unticked pairs must not share a wall; corner contact is allowed unless hole-free packing is enabled. Rooms may be rotated. "Interior" = touches the plot boundary nowhere, not even at a corner. Other rooms may or may not touch it. Leftover space can be any shape.</div>
  </section>
 
  <section><h2>Run</h2>
@@ -339,6 +340,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px}.opts label{displ
    <select id="exSel" style="width:auto"><option value="">Load example…</option></select>
    <button id="save">Save</button><button id="load">Load</button><input type="file" id="file" accept=".json" style="display:none"></div>
    <div class="mut" id="exampleNote" aria-live="polite"></div>
+  <div class="row"><label>Require hole-free packing <select id="hf"><option value="no">No</option><option value="yes">Yes</option></select></label></div>
+  <div class="mut">Yes: triangular bounded faces, no non-adjacent corner contact, and no enclosed unused regions.</div>
   <div id="problems"></div>
   <div class="row"><button class="primary" id="run">Run</button><span class="mut" id="runStat"></span></div>
  </section>
@@ -444,7 +447,7 @@ function payload(){
  const rs={},lb={};rooms.forEach((r,i)=>{rs[i]=[r.w,r.h];if(r.n&&r.n.trim())lb[i]=r.n.trim()});
  return {polygon:polygon(),rects:rs,labels:lb,adjacency:[...adj].map(e=>e.split("-").map(Number)),
   interior:rooms.map((r,i)=>r.i?i:-1).filter(i=>i>=0),time_limit:+$("tl").value,
-  options:{}}
+  hole_free:$("hf").value==="yes",options:{}}
 }
 function exampleChanges(base, now){
  const notes=[], same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
@@ -461,6 +464,7 @@ function exampleChanges(base, now){
  const added=[...b].filter(k=>!a.has(k)),removed=[...a].filter(k=>!b.has(k));
  if(added.length||removed.length)notes.push(`adjacency: +${added.length}, −${removed.length} pairs`);
  if(!same([...base.interior].sort(),[...now.interior].sort()))notes.push("interior rooms changed");
+ if(base.hole_free!==now.hole_free)notes.push("hole-free packing: "+(now.hole_free?"Yes":"No"));
  if(base.time_limit!==now.time_limit)notes.push(`time limit ${base.time_limit} → ${now.time_limit} s`);
  return notes;
 }
@@ -471,6 +475,7 @@ function updateExampleNote(){
  $("exampleNote").textContent=notes.length?`Example ${id} modified: ${notes.join("; ")}.`:"";
 }
 $("tl").addEventListener("input",updateExampleNote);
+$("hf").addEventListener("change",()=>{clearResults();changed()});
 function changed(){
  updateExampleNote();
  const t=rooms.reduce((s,r)=>s+r.w*r.h,0);$("roomArea").textContent=rooms.length+" rooms · area "+(+t.toFixed(4));
@@ -600,6 +605,7 @@ $("addRoom").onclick=()=>{rooms.push({w:3,h:3,i:false});renderRooms();changed()}
 $("qadd").onclick=()=>{for(let k=0;k<+$("qn").value;k++)rooms.push({w:+$("qw").value,h:+$("qh").value,i:false});renderRooms();changed()};
 function setState(d){
  $("tl").value=d.time_limit??60;
+ $("hf").value=d.hole_free===true?"yes":"no";
  mode="C";$("tabC").onclick();$("corners").value=d.polygon.map(q=>q.join(",")).join("\n");
  const n=Math.max(...Object.keys(d.rects).map(Number))+1;
  rooms=[];for(let i=0;i<n;i++){const r=d.rects[i]||[1,1];rooms.push({w:r[0],h:r[1],i:(d.interior||[]).includes(i),n:(d.labels||{})[i]||""})}

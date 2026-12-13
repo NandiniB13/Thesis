@@ -66,3 +66,7 @@ To use another port: `python packer_ui.py --port 9000`.
 ## Interpreting results
 
 A successful result is a feasible layout on the normalized lattice. A completed unsuccessful search establishes infeasibility on that lattice only; a timeout is inconclusive. Continuous placements outside the chosen grid may be missed. The time limit is a search deadline, not a strict process-level wall-clock guarantee.
+
+## Optional hole-free mode
+
+Select Yes for Require hole-free packing in the UI (or answer y at the command-line prompt). This enables the triangular bounded-face graph pre-check, forbids all contact between non-adjacent rooms, and rejects enclosed unused regions. External unused space is allowed. The default is No. JSON inputs may specify `"hole_free": true`. The graph check is necessary, not sufficient, and is subject to the search deadline.
