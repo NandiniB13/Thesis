@@ -548,12 +548,16 @@ function renderRuns(){
  box.innerHTML=runs.map(r=>`<div class="run" id="run${r.n}">${runHtml(r)}</div>`).join("");
  const running=runs.filter(r=>r.state==="running").length;$("runStat").textContent=running?running+" running":"";
 }
+function clearResults(){
+ runs=[];clearInterval(poller);poller=null;$("runStat").textContent="";renderRuns();
+}
 function renderOne(r){const d=$("run"+r.n);if(d)d.innerHTML=runHtml(r);const running=runs.filter(x=>x.state==="running").length;$("runStat").textContent=running?running+" running":""}
 async function poll(){
  const live=runs.filter(r=>r.state==="running");
  if(!live.length){clearInterval(poller);poller=null;return}
  for(const r of live){
   let st;try{st=await (await fetch("/status?job="+r.job)).json()}catch(e){continue}
+  if(!runs.includes(r)||r.state!=="running")continue;
   if(st.state==="done"){r.state="done";r.res=st.result;unlockUI();renderOne(r)}
   else if(st.state==="stopped"){r.state="stopped";unlockUI();renderOne(r)}
   else if(st.state==="gone"){r.state="done";r.res={status:"invalid",errors:["The server no longer knows this run (it was restarted)."]};unlockUI();renderOne(r)}
@@ -599,7 +603,7 @@ function setState(d){
  mode="C";$("tabC").onclick();$("corners").value=d.polygon.map(q=>q.join(",")).join("\n");
  const n=Math.max(...Object.keys(d.rects).map(Number))+1;
  rooms=[];for(let i=0;i<n;i++){const r=d.rects[i]||[1,1];rooms.push({w:r[0],h:r[1],i:(d.interior||[]).includes(i),n:(d.labels||{})[i]||""})}
- adj=new Set(d.adjacency.map(([a,b])=>key(a,b)));gpos={};renderRooms();changed()}
+ adj=new Set(d.adjacency.map(([a,b])=>key(a,b)));gpos={};clearResults();renderRooms();changed()}
 $("save").onclick = () => {
     const p = payload();
     const content = "{\n" +
